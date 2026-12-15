@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import os, sys, math, json
+import os, sys, math, json, csv, io, re
 from datetime import datetime
 import pandas as pd
 import xml.etree.ElementTree as ET
@@ -11,16 +11,53 @@ class ProcessMiningEngine:
         self.raw_df = None
         self.columns = []
 
-    def load_csv(self, file_path_or_buffer, delimiter=None):
-        """Загрузка CSV файла с автоматическим определением разделителя"""
-        if delimiter:
-            df = pd.read_csv(file_path_or_buffer, delimiter=delimiter)
-        else:
+    @staticmethod
+    def decode_bytes(raw_bytes: bytes) -> str:
+        """Декодирование байтов: UTF-8 BOM, затем Windows-1251, затем UTF-8 fallback"""
+        for enc in ("utf-8-sig", "cp1251"):
             try:
-                df = pd.read_csv(file_path_or_buffer)
-            except Exception:
-                df = pd.read_csv(file_path_or_buffer, delimiter=';')
-        
+                return raw_bytes.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return raw_bytes.decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _detect_csv_delimiter(text: str) -> str:
+        """Определение разделителя CSV по первым непустым строкам"""
+        non_empty = [line for line in text.splitlines() if line.strip()][:5]
+        if not non_empty:
+            return ","
+        sample = "\n".join(non_empty)
+        try:
+            return csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+        except Exception:
+            first = non_empty[0]
+            counts = {d: first.count(d) for d in (";", ",", "\t", "|")}
+            best_delim, best_count = max(counts.items(), key=lambda item: item[1])
+            return best_delim if best_count > 0 else ","
+
+    def load_csv(self, file_path_or_buffer, delimiter=None):
+        """Загрузка CSV файла с автоопределением кодировки (UTF-8 BOM / cp1251) и разделителя"""
+        if isinstance(file_path_or_buffer, (str, os.PathLike)):
+            with open(file_path_or_buffer, "rb") as f:
+                text = self.decode_bytes(f.read())
+        elif isinstance(file_path_or_buffer, bytes):
+            text = self.decode_bytes(file_path_or_buffer)
+        else:
+            raw = file_path_or_buffer.read()
+            text = self.decode_bytes(raw) if isinstance(raw, bytes) else str(raw).lstrip("\ufeff")
+
+        detected_delim = delimiter if delimiter else self._detect_csv_delimiter(text)
+        df = pd.read_csv(io.StringIO(text), delimiter=detected_delim)
+
+        if delimiter is None and len(df.columns) == 1:
+            header = str(df.columns[0])
+            for candidate in (";", "\t", "|", ","):
+                if candidate in header:
+                    df = pd.read_csv(io.StringIO(text), delimiter=candidate)
+                    break
+
+        df.columns = [str(c).lstrip("\ufeff").strip() for c in df.columns]
         self.raw_df = df
         self.columns = list(df.columns)
         return {
@@ -30,21 +67,69 @@ class ProcessMiningEngine:
         }
 
     def load_json(self, file_path_or_content):
-        """Загрузка журнала событий из формата JSON (массив объектов или трасс)"""
-        if isinstance(file_path_or_content, str):
-            try:
-                data = json.loads(file_path_or_content)
-            except Exception:
-                with open(file_path_or_content, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+        """Загрузка журнала событий из JSON (массив, traces, OData value, Jira changelog, NDJSON)"""
+        if isinstance(file_path_or_content, bytes):
+            text = self.decode_bytes(file_path_or_content)
+        elif isinstance(file_path_or_content, os.PathLike) or (
+            isinstance(file_path_or_content, str)
+            and "\n" not in file_path_or_content
+            and len(file_path_or_content) < 512
+            and os.path.exists(file_path_or_content)
+        ):
+            with open(file_path_or_content, "rb") as f:
+                text = self.decode_bytes(f.read())
+        elif isinstance(file_path_or_content, str):
+            text = file_path_or_content.lstrip("\ufeff")
         else:
-            data = json.load(file_path_or_content)
+            raw = file_path_or_content.read()
+            text = self.decode_bytes(raw) if isinstance(raw, bytes) else str(raw).lstrip("\ufeff")
+
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            nd_records = []
+            try:
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if stripped:
+                        nd_records.append(json.loads(stripped))
+            except json.JSONDecodeError as exc:
+                raise ValueError("Некорректный формат JSON / NDJSON") from exc
+            if not nd_records:
+                raise ValueError("Некорректный формат JSON / NDJSON")
+            data = nd_records
 
         records = []
         if isinstance(data, list):
             records = data
         elif isinstance(data, dict):
-            if "events" in data and isinstance(data["events"], list):
+            if (
+                "issues" in data
+                and isinstance(data["issues"], list)
+                and any(isinstance(x, dict) and isinstance(x.get("changelog"), dict) for x in data["issues"])
+            ):
+                for issue in data["issues"]:
+                    if not isinstance(issue, dict):
+                        continue
+                    case_id = issue.get("key") or issue.get("id") or "unknown"
+                    histories = (issue.get("changelog") or {}).get("histories", [])
+                    for h in histories:
+                        if not isinstance(h, dict):
+                            continue
+                        ts = h.get("created")
+                        author_obj = h.get("author") or {}
+                        author = author_obj.get("displayName") or author_obj.get("name") or "Не указан"
+                        items = h.get("items") or []
+                        status_items = [it for it in items if isinstance(it, dict) and it.get("field") == "status"]
+                        for item in status_items:
+                            records.append({
+                                "case_id": case_id,
+                                "activity": item.get("toString") or item.get("to") or "status",
+                                "timestamp": ts,
+                                "resource": author,
+                                "from_status": item.get("fromString") or ""
+                            })
+            elif "events" in data and isinstance(data["events"], list):
                 records = data["events"]
             elif "traces" in data and isinstance(data["traces"], list):
                 for tr in data["traces"]:
@@ -53,6 +138,8 @@ class ProcessMiningEngine:
                         item = dict(ev)
                         item["case_id"] = cid
                         records.append(item)
+            elif "value" in data and isinstance(data["value"], list):
+                records = data["value"]
             else:
                 for k, v in data.items():
                     if isinstance(v, list):
@@ -88,10 +175,11 @@ class ProcessMiningEngine:
                     case_id = attr.attrib.get("value", case_id)
             
             for event in trace.findall(f"{ns}event"):
-                act = "unknown"
-                ts = "1970-01-01 00:00:00"
-                res = "unknown"
-                
+                act = None
+                ts = None
+                res = None
+                fallback_res = None
+
                 for attr in event:
                     key = attr.attrib.get("key")
                     val = attr.attrib.get("value")
@@ -101,12 +189,14 @@ class ProcessMiningEngine:
                         ts = val
                     elif key in ["org:resource", "resource"]:
                         res = val
+                    elif res is None and key in ["Ответственный", "Assignee", "Сотрудник", "org:group", "user", "actor"]:
+                        fallback_res = val
 
                 records.append({
                     "case_id": case_id,
                     "activity": act,
                     "timestamp": ts,
-                    "resource": res
+                    "resource": res if res is not None else (fallback_res if fallback_res is not None else "Не указан")
                 })
 
         df = pd.DataFrame(records)
@@ -122,8 +212,19 @@ class ProcessMiningEngine:
         df = self.raw_df.copy()
         df = df.dropna(subset=[case_col, act_col, time_col])
         
-        # Приведение времени к datetime
-        df["_parsed_time"] = pd.to_datetime(df[time_col], errors="coerce")
+        # Приведение времени к datetime с поддержкой ДД.ММ.ГГГГ и смешанных часовых поясов
+        time_series = df[time_col].astype(str).str.strip()
+        sample_vals = [v for v in time_series.tolist() if v and v.lower() != "nan"][:50]
+        is_dot_date = any(re.match(r"^\d{1,2}\.\d{1,2}\.\d{2,4}", v) for v in sample_vals)
+
+        if is_dot_date:
+            parsed = pd.to_datetime(time_series, dayfirst=True, format="mixed", errors="coerce")
+        else:
+            parsed = pd.to_datetime(time_series, format="mixed", utc=True, errors="coerce")
+            if parsed.isna().all():
+                parsed = pd.to_datetime(time_series, format="mixed", dayfirst=True, errors="coerce")
+
+        df["_parsed_time"] = parsed
         df = df.dropna(subset=["_parsed_time"])
         df = df.sort_values(by=[case_col, "_parsed_time"])
 

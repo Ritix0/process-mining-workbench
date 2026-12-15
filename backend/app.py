@@ -140,37 +140,38 @@ def load_preset(preset_id: str):
 
 @app.post("/api/v1/logs/upload")
 async def upload_log(file: UploadFile = File(...)):
-    """Загрузка пользовательского CSV или XES файла"""
+    """Загрузка пользовательского CSV, XES или JSON файла"""
     content = await file.read()
-    filename = file.filename.lower()
+    filename = (file.filename or "").lower()
 
-    if filename.endswith(".xes"):
-        metrics = engine.load_xes(io.BytesIO(content))
-        graph_res = engine.build_dfg(node_threshold_pct=0.0, edge_threshold_pct=5.0)
-        return {
-            "type": "xes",
-            "metrics": metrics,
-            "columns": engine.columns,
-            "graph": graph_res["graph"]
-        }
-    elif filename.endswith(".json"):
-        text = content.decode("utf-8", errors="ignore")
-        preview_data = engine.load_json(text)
-        return {
-            "type": "json",
-            "columns": preview_data["columns"],
-            "total_rows": preview_data["total_rows"],
-            "preview": preview_data["preview"]
-        }
-    else:
-        text_stream = io.StringIO(content.decode("utf-8", errors="ignore"))
-        preview_data = engine.load_csv(text_stream)
-        return {
-            "type": "csv",
-            "columns": preview_data["columns"],
-            "total_rows": preview_data["total_rows"],
-            "preview": preview_data["preview"]
-        }
+    try:
+        if filename.endswith(".xes"):
+            metrics = engine.load_xes(io.BytesIO(content))
+            graph_res = engine.build_dfg(node_threshold_pct=0.0, edge_threshold_pct=5.0)
+            return {
+                "type": "xes",
+                "metrics": metrics,
+                "columns": engine.columns,
+                "graph": graph_res["graph"]
+            }
+        elif filename.endswith(".json"):
+            preview_data = engine.load_json(content)
+            return {
+                "type": "json",
+                "columns": preview_data["columns"],
+                "total_rows": preview_data["total_rows"],
+                "preview": preview_data["preview"]
+            }
+        else:
+            preview_data = engine.load_csv(io.BytesIO(content))
+            return {
+                "type": "csv",
+                "columns": preview_data["columns"],
+                "total_rows": preview_data["total_rows"],
+                "preview": preview_data["preview"]
+            }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Ошибка разбора файла: {e}")
 
 @app.post("/api/v1/logs/map")
 def map_columns(req: MapRequest):
